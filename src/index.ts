@@ -56,26 +56,25 @@ export default Plugin.define({
         pending.delete(event.data.id)
         if (event.type !== "form.replied") continue
         const { choice } = event.data.answer
-        if (typeof choice === "string")
-          void item
-            .run(choice)
-            .catch(async (error) => {
-              await display(item.sessionID, "Command failed", error instanceof Error ? error.message : "Request failed")
-            })
-            .catch(console.error)
+        if (typeof choice !== "string") continue
+        void item
+          .run(choice)
+          .catch((error) =>
+            display(item.sessionID, "Command failed", error instanceof Error ? error.message : "Request failed"),
+          )
+          .catch(console.error)
       }
     })().catch((error) => {
       if (!controller.signal.aborted) console.error(error)
     })
-    async function client(sessionID: string) {
+    async function client(session: Awaited<ReturnType<typeof ctx.session.get>>) {
       const endpoint = await discover()
       if (!endpoint) throw new Error("OpenCode background service unavailable")
       const api = OpenCode.make({
         baseUrl: endpoint.url,
         headers: endpoint.auth ? headers({ url: endpoint.url, auth: endpoint.auth }) : {},
       })
-      const session = await ctx.session.get({ sessionID })
-      const source = await api.session.get({ sessionID })
+      const source = await api.session.get({ sessionID: session.id })
       if (source.projectID !== session.projectID || source.time.created !== session.time.created)
         throw new Error("Session belongs to another service")
       return api
@@ -98,7 +97,7 @@ export default Plugin.define({
           if (!source.fork) throw new Error("Run /merge inside a forked session")
           const parent = await ctx.session.get({ sessionID: source.fork.sessionID })
           const target = parent.title || parent.id
-          const api = await client(sessionID)
+          const api = await client(source)
           async function page(cursor?: string): Promise<void> {
             while (true) {
               const messages = await api.message.list({
@@ -130,9 +129,7 @@ export default Plugin.define({
                 sessionID,
                 `Add answer to ${target}`,
                 [
-                  ...replies.map(({ id, text }) => {
-                    return { value: id, label: text.replace(spaces, " ").slice(0, 150) }
-                  }),
+                  ...replies.map(({ id, text }) => ({ value: id, label: text.replace(spaces, " ").slice(0, 150) })),
                   ...(next ? [{ value: "older", label: "Older answers…" }] : []),
                 ],
                 async (choice) => {
@@ -174,7 +171,7 @@ export default Plugin.define({
                 "text · Pick from user messages matching text",
               ].join("\n"),
             )
-          const api = await client(sessionID)
+          const api = await client(await ctx.session.get({ sessionID }))
           async function fork(before?: string) {
             const child = await api.session.fork({ sessionID, before })
             await display(sessionID, "Fork created", `${child.title}\n${child.id}`)
@@ -184,70 +181,56 @@ export default Plugin.define({
             const message = await api.session.message.get({ sessionID, messageID: argument })
             return fork(message.id)
           }
-          if (relative.test(argument) && Number(argument) > 0) {
-            let remaining = Number(argument)
-            let cursor: string | undefined
-            while (remaining > 0) {
-              const limit = Math.min(remaining, 200)
-              const messages = await api.message.list({
-                sessionID,
-                type: "user",
-                order: cursor ? undefined : "desc",
-                cursor,
-                limit,
-              })
-              const message = messages.data[remaining - 1]
-              if (message) return fork(message.id)
-              if (!(messages.data.length && messages.cursor.next)) break
-              remaining -= messages.data.length
-              cursor = messages.cursor.next
-            }
-            throw new Error("No such user message")
-          }
+          let remaining = relative.test(argument) ? Number(argument) : 0
           const query = argument === "list" ? "" : argument.toLowerCase()
           async function page(cursor?: string): Promise<void> {
-            let messages: Awaited<ReturnType<typeof api.message.list>>
-            do {
-              messages = await api.message.list({
+            while (true) {
+              const { data, cursor: links } = await api.message.list({
                 sessionID,
                 type: "user",
                 order: cursor ? undefined : "desc",
-                limit: 25,
+                limit: remaining ? Math.min(remaining, 200) : 25,
                 cursor,
               })
-              cursor = messages.data.length === 25 ? (messages.cursor.next ?? undefined) : undefined
-            } while (
-              cursor &&
-              query &&
-              !messages.data.some((m) => m.type === "user" && m.text.toLowerCase().includes(query))
-            )
-            const options = messages.data.flatMap((m) =>
-              m.type === "user" && m.text.toLowerCase().includes(query)
-                ? [
-                    {
-                      value: m.id,
-                      label: m.text.replace(spaces, " ").slice(0, 120) || "Attachment",
-                      description: new Date(m.time.created).toLocaleString(),
-                    },
-                  ]
-                : [],
-            )
-            const next = cursor
-            if (!options.length && query) return display(sessionID, "Fork", "No matching user messages")
-            return select(
-              sessionID,
-              "Fork before message",
-              [
-                ...(query ? [] : [{ value: "latest", label: "Copy entire conversation" }]),
-                ...options,
-                ...(next ? [{ value: "older", label: "Older messages…" }] : []),
-              ],
-              async (choice) => {
-                if (choice === "older" && next) return page(next)
-                if (!query && choice === "latest") return fork()
-                if (options.some((o) => o.value === choice)) await fork(choice)
-              },
-            )
+              if (remaining > 0) {
+                const message = data[remaining - 1]
+                if (message) return fork(message.id)
+                if (!data.length || !links.next) throw new Error("No such user message")
+                remaining -= data.length
+                cursor = links.next
+                continue
+              }
+              const next = data.length === 25 ? links.next : undefined
+              const options = data.flatMap((m) => {
+                if (m.type !== "user" || !m.text.toLowerCase().includes(query)) return []
+                return [
+                  {
+                    value: m.id,
+                    label: m.text.replace(spaces, " ").slice(0, 120) || "Attachment",
+                    description: new Date(m.time.created).toLocaleString(),
+                  },
+                ]
+              })
+              if (!options.length && query) {
+                if (!next) return display(sessionID, "Fork", "No matching user messages")
+                cursor = next
+                continue
+              }
+              return select(
+                sessionID,
+                "Fork before message",
+                [
+                  ...(query ? [] : [{ value: "latest", label: "Copy entire conversation" }]),
+                  ...options,
+                  ...(next ? [{ value: "older", label: "Older messages…" }] : []),
+                ],
+                async (choice) => {
+                  if (choice === "older" && next) return page(next)
+                  if (!query && choice === "latest") return fork()
+                  if (options.some((o) => o.value === choice)) await fork(choice)
+                },
+              )
+            }
           }
           await page()
         },
